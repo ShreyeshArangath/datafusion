@@ -154,7 +154,17 @@ pub fn flatten_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
                     Ok(Arc::new(flattened_array) as ArrayRef)
                 }
                 LargeList(_) => {
-                    exec_err!("flatten does not support type '{:?}'", array.data_type())?
+                    let values = convert_large_list_to_list(&values)?;
+                    let (inner_field, inner_offsets, inner_values, _) =
+                        as_list_array(&values)?.clone().into_parts();
+                    let offsets = get_offsets_for_flatten::<i32>(inner_offsets, offsets);
+                    let flattened_array = GenericListArray::<i32>::new(
+                        inner_field,
+                        offsets,
+                        inner_values,
+                        nulls,
+                    );
+                    Ok(Arc::new(flattened_array) as ArrayRef)
                 }
                 _ => Ok(Arc::clone(array) as ArrayRef),
             }
@@ -166,17 +176,21 @@ pub fn flatten_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
 
             match values.data_type() {
                 List(_) => {
-                    let (inner_field, inner_offsets, inner_values, _) =
-                        as_list_array(&values)?.clone().into_parts();
-                    let offsets = get_large_offsets_for_flatten(inner_offsets, offsets);
-                    let flattened_array = GenericListArray::<i64>::new(
-                        inner_field,
-                        offsets,
-                        inner_values,
-                        nulls,
-                    );
-
-                    Ok(Arc::new(flattened_array) as ArrayRef)
+                    match convert_large_list_to_list(&values) {
+                        Ok(list_array) => {
+                            let (inner_field, inner_offsets, inner_values, _) =
+                                as_list_array(&list_array)?.clone().into_parts();
+                            let offsets = get_offsets_for_flatten::<i32>(inner_offsets, offsets);
+                            let flattened_array = GenericListArray::<i32>::new(
+                                inner_field,
+                                offsets,
+                                inner_values,
+                                nulls,
+                            );
+                            Ok(Arc::new(flattened_array) as ArrayRef)
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 LargeList(_) => {
                     let (inner_field, inner_offsets, inner_values, nulls) =
@@ -199,6 +213,33 @@ pub fn flatten_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
             exec_err!("flatten does not support type '{:?}'", array.data_type())
         }
     }
+}
+
+fn convert_large_list_to_list(arr: &ArrayRef) -> Result<ArrayRef> {
+    let large_list_array = as_large_list_array(arr)?;
+    if large_list_array
+        .offsets()
+        .iter()
+        .any(|offset| i32::try_from(*offset).is_err())
+    {
+        return exec_err!(
+            "Cannot convert LargeList to List because offsets are too large"
+        );
+    }
+    let offsets = large_list_array
+        .offsets()
+        .iter()
+        .map(|offset| *offset as i32)
+        .collect::<Vec<i32>>();
+    let offsets = OffsetBuffer::new(offsets.into());
+    let (inner_field, _, inner_values, nulls) = large_list_array.clone().into_parts();
+    let flattened_array = GenericListArray::<i32>::new(
+        inner_field,
+        offsets,
+        inner_values,
+        nulls,
+    );
+    Ok(Arc::new(flattened_array) as ArrayRef)
 }
 
 // Create new offsets that are equivalent to `flatten` the array.
